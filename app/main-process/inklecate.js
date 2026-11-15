@@ -5,6 +5,10 @@ const path = require("path");
 const electron = require('electron');
 const ipc = electron.ipcMain;
 const mkdirp = require('mkdirp');
+const TagFormat = require('../renderer/tagFormat.js').TagFormat;
+const ParagraphSpacing = require('../renderer/paragraphSpacing.js');
+const { SourceMapProtocol } = require('./sourceMapProtocol.js');
+const { InkJsonStream } = require('./inkJsonStream.js');
 
 // inklecate is packaged outside of the main asar bundle since it's executable
 const inklecateNames = {
@@ -50,6 +54,11 @@ function compile(compileInstruction, requester) {
         var fullInkPath = path.join(uniqueDirPath, relativePath);
         var inkFileContent = compileInstruction.updatedFiles[relativePath];
 
+        // The compiler only ever sees tags in their one accepted shape (#tag: value,
+        // flush left), whatever the text looked like when it arrived.
+        if( path.extname(relativePath).toLowerCase() === ".ink" )
+            inkFileContent = ParagraphSpacing.annotate(TagFormat.normalizeText(inkFileContent));
+
         if( path.dirname(relativePath) != "." ) {
             var fullDir = path.dirname(fullInkPath);
             mkdirp.sync(fullDir);
@@ -79,6 +88,13 @@ function compile(compileInstruction, requester) {
     inklecateOptions.push(mainInkPath);
 
     var inklecatePathToUse = inklecatePath;
+    if( compileInstruction.play && process.env.INKY_EXPERIMENTAL_INKLECATE ) {
+        inklecatePathToUse = process.env.INKY_EXPERIMENTAL_INKLECATE;
+        if( !path.isAbsolute(inklecatePathToUse) ) {
+            requester.send('play-story-unexpected-error', "INKY_EXPERIMENTAL_INKLECATE must be an absolute path", sessionId);
+            return;
+        }
+    }
     if( compileInstruction.inkJsCompatible ) {
         var inklecateName = path.basename(inklecatePath);
         var inklecateFolderName = path.dirname(inklecatePath);
@@ -88,6 +104,7 @@ function compile(compileInstruction, requester) {
     const playProcess = spawn(inklecatePathToUse, inklecateOptions, {
         "cwd": path.dirname(inklecatePathToUse),
         "env": {
+            ...process.env,
             "MONO_BUNDLED_OPTIONS": "--debug"
         }
     });
@@ -98,9 +115,17 @@ function compile(compileInstruction, requester) {
         stopped: false,
         ended: false,
         evaluatingExpression: false,
-        justRequestedDebugSource: false
+        justRequestedDebugSource: false,
+        sourceMapProtocol: new SourceMapProtocol()
     };
     var session = sessions[sessionId];
+
+    playProcess.on('error', (error) => {
+        console.error(`Failed to launch inklecate at '${inklecatePathToUse}':`, error);
+        if( !requester.isDestroyed() ) {
+            requester.send('play-story-unexpected-error', error.message, sessionId);
+        }
+    });
 
     playProcess.stderr.setEncoding('utf8');
     playProcess.stderr.on('data', (data) => {
@@ -141,44 +166,26 @@ function compile(compileInstruction, requester) {
     var issueRegex = /^(ERROR|WARNING|RUNTIME ERROR|RUNTIME WARNING|TODO): ('([^']+)' )?(line (\d+):)?(.*)/;
     var debugSourceRegex = /^DebugSource: (line (\d+) of (.*)|Unknown source)/;
 
-    var stdoutTextBuffer = "";
+    // stdout is an unframed stream: separate JSON objects may be adjacent,
+    // or one object may be split across chunks. Never parse by newline alone.
+    const jsonStream = new InkJsonStream(raw => {
+        console.error("Failed to parse JSON response from inklecate: " + raw);
+    });
     playProcess.stdout.on('data', (text) => {
-
-        // Strip Byte order mark
-        text = text.replace(/^\uFEFF/, '');
-        if( text.length == 0 ) return;
-
-        stdoutTextBuffer += text;
-        // end of transmission should always be a \n or }
-        // if not, wait for more data.
-        if(!["\n", "}"].includes(stdoutTextBuffer.substr(-1))){
-            return;
-        }
-
-        var lines = stdoutTextBuffer.split('\n');
-        stdoutTextBuffer = ""; //we have enough : clear the buffer.
-
-        for(var i=0; i<lines.length; ++i) {
-            var line = lines[i].trim();
-
-            // Ignore blank lines
-            if( line.length == 0 )
-                continue;
-            
-            
-            try {
-                var jsonResponse = JSON.parse(line);
-            } catch(err) {
-                console.error("Failed to parse JSON response from inklecate: "+line);
-                continue;
-            }
+        for( const jsonResponse of jsonStream.push(text) ) {
 
             if( requester.isDestroyed() ) {
                 break;
             }
 
             // Issues
-            if( jsonResponse.issues !== undefined ) {
+            if( jsonResponse.sourceMapProtocol !== undefined ) {
+                if( !session.sourceMapProtocol.handshake(jsonResponse.sourceMapProtocol) ) {
+                    console.warn("Unsupported or duplicate Ink source-map handshake; Alt-click navigation is unavailable for this session.");
+                    session.warnedMissingSourceMap = true;
+                }
+            }
+            else if( jsonResponse.issues !== undefined ) {
                 for(let issue of jsonResponse.issues) {
                     let issueMatches = issue.match(issueRegex);
                     if(issueMatches === null){ //falback if regexp fails
@@ -255,7 +262,12 @@ function compile(compileInstruction, requester) {
             
             // Story text
             else if( jsonResponse.text !== undefined ) {
-                requester.send('play-generated-text', jsonResponse.text, sessionId);
+                const sourceMap = session.sourceMapProtocol.acceptText(jsonResponse.text, jsonResponse.sourceMap);
+                if( !sourceMap && !session.warnedMissingSourceMap ) {
+                    session.warnedMissingSourceMap = true;
+                    console.warn("Missing or invalid Ink source-map protocol; Alt-click navigation is unavailable for this session.");
+                }
+                requester.send('play-generated-text', jsonResponse.text, sessionId, sourceMap);
             }
             
             // End of story, but keep process running for debug source lookups
