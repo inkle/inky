@@ -88,6 +88,7 @@ LiveCompiler.setEvents({
         
     },
     compileComplete: (sessionId) => {
+        PlayerView.setImageBaseDir(InkProject.currentProject.mainInk.projectDir);
         PlayerView.prepareForNewPlaythrough(sessionId);
         EditorView.clearErrors();
         ToolbarView.clearIssueSummary();

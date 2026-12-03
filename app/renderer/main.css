@@ -670,6 +670,15 @@ img.issue-icon.warning {
     display: none;
 }
 
+#player p.tagImage {
+  text-align: center;
+}
+
+#player p.tagImage img {
+  max-width: 100%;
+  max-height: 60vh;
+}
+
 #player p.end {
   font-weight: bold;
   text-align: center;
